@@ -1,0 +1,162 @@
+MÔ TẢ HỆ THỐNG REHABAI: TRỢ LÝ HỘI THOẠI RAG CHO PHỤC HỒI CHỨC NĂNG
+
+I. Bối cảnh và mục tiêu hệ thống
+
+RehabAI là một hệ thống trợ lý hội thoại tiếng Việt định hướng lĩnh vực phục hồi chức năng, được xây dựng theo mô hình Retrieval-Augmented Generation (RAG). Điểm cốt lõi của RAG nằm ở việc “neo” câu trả lời vào một kho tri thức chuyên ngành: thay vì chỉ dựa vào trí nhớ tham số của mô hình ngôn ngữ, hệ thống chủ động truy hồi các đoạn tài liệu liên quan nhất từ kho dữ liệu đã lập chỉ mục theo vector, rồi đưa chúng vào ngữ cảnh điều khiển quá trình sinh. Mục tiêu của cách tiếp cận này là tăng độ bám sát chuyên môn, giảm khả năng trả lời mơ hồ/không kiểm chứng, đồng thời duy trì khả năng diễn giải tự nhiên của hội thoại.
+
+Ở góc độ trải nghiệm, hệ thống hướng tới tương tác dạng tư vấn: câu trả lời được cung cấp theo dạng “tăng dần” theo thời gian (streaming) để giảm độ trễ cảm nhận khi trả lời dài; lịch sử hội thoại được giữ lại ở mức ứng dụng để duy trì mạch đối thoại; đồng thời kho tri thức được quản trị theo cấu trúc có metadata nhằm hỗ trợ kiểm soát chất lượng dữ liệu và vận hành hệ thống.
+
+II. Kiến trúc tổng thể và vai trò các thành phần
+
+Hệ thống được tổ chức theo kiến trúc tách lớp gồm bốn khối chính: Frontend, Backend, Vector Database và LLM Provider.
+
+Tầng Frontend là một web application xây dựng trên React và TypeScript, đóng gói bằng Vite. UI sử dụng hệ shadcn/ui dựa trên Radix primitives kết hợp TailwindCSS nhằm đảm bảo khả năng phát triển nhanh, tính nhất quán về giao diện, và dễ mở rộng thành các màn hình/luồng khác (quản lý hội thoại, gợi ý câu hỏi). Frontend đảm nhiệm (1) thu thập đầu vào từ người dùng, (2) trình bày kết quả theo thời gian thực, (3) quản lý “phiên hội thoại” ở phía client. Việc lưu phiên trò chuyện tại trình duyệt (ví dụ qua localStorage) có hai vai trò: tạo khả năng xem lại lịch sử mà không cần triển khai cơ chế lưu trữ server phức tạp trong giai đoạn đầu, và cung cấp một bộ nhớ hội thoại ngắn hạn (recent history) để gửi kèm câu hỏi mới nhằm duy trì ngữ cảnh.
+
+Tầng Backend là một dịch vụ ứng dụng viết trên FastAPI, cung cấp kênh giao tiếp thời gian thực cho hội thoại và endpoint kiểm tra tình trạng hoạt động. Backend đóng vai trò điều phối pipeline RAG ở thời gian chạy: tiếp nhận câu hỏi và lịch sử, tạo embedding cho câu hỏi, truy hồi các đoạn tài liệu liên quan từ kho vector, xây dựng ngữ cảnh tham khảo có cấu trúc, rồi gọi LLM để sinh câu trả lời theo ngữ cảnh. Đây là nơi tập trung logic nghiệp vụ và kiểm soát chất lượng ngữ cảnh, tách biệt rõ với giao diện.
+
+Về mặt giao tiếp, hệ thống sử dụng đồng thời hai cơ chế: (i) HTTP cho các thao tác kiểm tra dịch vụ (ví dụ kiểm tra “sống/chết”, thông tin cấu hình mức cao), và (ii) WebSocket cho kênh hội thoại thời gian thực. Việc lựa chọn WebSocket thay vì chỉ dùng HTTP request/response truyền thống là hợp lý cho kịch bản chat: kết nối hai chiều được duy trì, cho phép đẩy dữ liệu liên tục từ server về client khi mô hình đang sinh câu trả lời, đồng thời giảm overhead thiết lập kết nối lặp lại cho mỗi lượt gửi/nhận.
+
+Tầng Vector Database sử dụng Qdrant (triển khai cloud), đóng vai trò kho lưu trữ vector và công cụ truy vấn lân cận gần nhất (Nearest Neighbor Search). Qdrant lưu embedding của từng “đoạn tri thức” (chunk) cùng với payload metadata (tiêu đề, nguồn, mô tả, domain, thời gian, tác giả, độ dài). Cấu trúc này cho phép hệ thống vừa truy hồi theo ngữ nghĩa (dựa trên vector) vừa duy trì năng lực quản trị dữ liệu theo nguồn/nhóm chủ đề (dựa trên metadata), phục vụ kiểm soát chất lượng kho tri thức và vận hành lâu dài.
+
+Tầng LLM Provider là dịch vụ mô hình ngôn ngữ được truy cập qua API (cấu hình bởi biến môi trường). LLM chịu trách nhiệm sinh câu trả lời cuối cùng, nhưng được “ràng buộc mềm” bởi system prompt và “ràng buộc cứng hơn” bởi ngữ cảnh truy hồi (retrieved context). Việc tách LLM thành một provider cho phép thay đổi mô hình theo yêu cầu chất lượng/chi phí mà không làm thay đổi kiến trúc chung.
+
+III. Kỹ thuật cốt lõi: RAG và các thành phần kỹ thuật liên quan
+
+0) Thuật ngữ và định nghĩa kỹ thuật (đặt nền tảng)
+
+Để làm rõ cơ chế hệ thống, phần này định nghĩa các khái niệm cốt lõi thường xuất hiện trong RAG.
+
+Chunking (chia đoạn) là quá trình biến một tài liệu dài (bài viết web, hướng dẫn bài tập, tài liệu y khoa) thành nhiều đoạn ngắn hơn (chunk). Mỗi chunk được coi như một “đơn vị tri thức” có thể truy hồi độc lập. Về bản chất, chunking là một bài toán “phân đoạn văn bản” nhằm tối ưu cho hai mục tiêu: (i) mỗi đoạn đủ ngắn để embedding giữ được tính phân biệt và (ii) mỗi đoạn đủ dài để chứa thông tin có nghĩa, có thể dùng làm ngữ cảnh cho mô hình ngôn ngữ. Trong RehabAI, chunking không cắt theo ký tự đơn thuần mà ưu tiên theo câu/đoạn, vì câu và đoạn là đơn vị ngữ nghĩa tự nhiên trong tiếng Việt. Overlap (chồng lấn) là cơ chế giữ lại một phần ngữ cảnh cuối của chunk trước (thường theo câu) đưa sang chunk sau, nhằm giảm mất mạch ở ranh giới phân đoạn.
+
+Embedding (biểu diễn vector) là kỹ thuật ánh xạ văn bản sang một vector số thực nhiều chiều \(\mathbb{R}^d\), sao cho các văn bản có nội dung gần nghĩa sẽ có vector “gần nhau” trong không gian vector. Có thể hiểu embedding như một dạng “tọa độ ngữ nghĩa”: mỗi câu/đoạn văn được gán một điểm trong không gian, và khoảng cách/góc giữa các điểm phản ánh mức tương đồng nội dung. Trong RehabAI, embedding được tạo bởi mô hình bi-encoder tiếng Việt (sentence-transformers). Chuẩn hóa embedding (normalize embeddings) thường đưa vector về độ dài 1 (norm bằng 1), nhờ đó phép đo cosine similarity trở nên ổn định hơn giữa các văn bản có độ dài khác nhau.
+
+Indexing (lập chỉ mục) trong bối cảnh vector search là quá trình tổ chức và lưu trữ các vector (kèm dữ liệu liên quan) theo cấu trúc dữ liệu/thuật toán cho phép truy vấn “lân cận gần nhất” nhanh. Nếu chỉ lưu danh sách vector thô và so sánh tuần tự với tất cả vector, chi phí sẽ tăng tuyến tính theo số lượng chunk và trở nên không thực tế khi kho tri thức lớn. Vector database như Qdrant cung cấp cơ chế indexing tối ưu để truy vấn top-k vector gần nhất trong thời gian thấp (thường sử dụng các kỹ thuật ANN – approximate nearest neighbors). Trong hệ thống, indexing diễn ra ở pha offline khi các chunk đã được embedding và được upsert vào collection; từ thời điểm đó, kho tri thức sẵn sàng cho retrieval ở thời gian chạy.
+
+Retrieval (truy hồi) là bước tìm ra các chunk liên quan nhất với câu hỏi. Câu hỏi được embedding thành vector truy vấn; sau đó hệ thống tìm các vector chunk gần nhất trong collection (top-k). Similarity (độ tương đồng) là thước đo “gần nhau” giữa vector truy vấn và vector chunk. Cosine similarity là một thước đo phổ biến, tính theo cos của góc giữa hai vector: giá trị càng cao thì càng tương đồng ngữ nghĩa. Trong thiết lập normalize embeddings, cosine similarity tương đương với dot product, giúp tối ưu tính toán và ổn định.
+
+Metadata/Payload là các trường thông tin phi-vector đi kèm mỗi chunk: tiêu đề, URL nguồn, mô tả, domain, tác giả, ngày xuất bản, độ dài… Các trường này không trực tiếp tham gia vào phép đo tương đồng, nhưng có vai trò quan trọng ở mức hệ thống: (i) hỗ trợ lọc và đánh giá chất lượng ngữ cảnh, (ii) hỗ trợ vận hành kho tri thức (theo dõi nguồn, theo dõi độ mới, kiểm tra trùng lặp), (iii) tạo nền tảng cho các chiến lược ranking theo độ tin cậy nếu hệ thống được mở rộng trong tương lai.
+
+Prompting (điều khiển lời nhắc) là cách tổ chức đầu vào cho LLM (hướng dẫn vai trò, quy tắc trả lời, ngữ cảnh tham khảo, lịch sử hội thoại) nhằm định hướng hành vi mô hình. Trong RAG, prompting “có điều kiện” nghĩa là prompt luôn được tạo dựa trên kết quả retrieval ở thời gian chạy, chứ không phải một prompt cố định.
+
+Streaming (truyền phát dần) là cơ chế phía mô hình/ứng dụng gửi nội dung câu trả lời theo từng phần khi mô hình đang sinh, thay vì đợi sinh xong toàn bộ mới trả. Ở mức hệ thống, streaming chủ yếu phục vụ mục tiêu giảm latency cảm nhận và cải thiện tính tương tác.
+
+1) Giao thức và mô hình trao đổi dữ liệu (Communication layer)
+
+Trong hệ thống, frontend và backend thiết lập một phiên giao tiếp WebSocket để phục vụ tương tác hội thoại. Ở mức khái niệm, mỗi “lượt hỏi” là một gói dữ liệu gồm: câu hỏi hiện tại (query) và một lát cắt lịch sử hội thoại gần nhất (history). History được biểu diễn theo dạng các lượt nói có vai trò (người dùng/trợ lý) và nội dung tương ứng. Cách biểu diễn này đáp ứng hai yêu cầu: (i) tối thiểu hóa dữ liệu cần gửi (chỉ giữ các lượt gần nhất) và (ii) cung cấp ngữ cảnh đủ cho mô hình hiểu ràng buộc của cuộc đối thoại.
+
+Ví dụ (minh họa ở mức mô tả, không phải mã nguồn): nếu người dùng đang ở lượt thứ 5 và đã nói “đau vai phải 2 tuần, đau tăng khi giơ tay”, thì history gửi kèm sẽ chứa một số lượt trước đó để backend duy trì tính nhất quán, tránh trả lời như một ca mới hoàn toàn. Khi backend bắt đầu sinh câu trả lời, dữ liệu được đẩy về phía client theo dạng dòng chảy (streaming) thay vì chờ hoàn chỉnh một lần, giúp giao diện có thể hiển thị dần theo thời gian.
+
+Ngoài WebSocket, hệ thống duy trì endpoint HTTP kiểm tra trạng thái dịch vụ để hỗ trợ vận hành và giám sát. Trong môi trường phát triển, frontend có thể cấu hình proxy để chuyển tiếp cả HTTP và WebSocket về backend, giảm vấn đề CORS và tránh phải sửa đường dẫn khi triển khai qua tunnel (ví dụ trong các bài demo).
+
+2) Chuẩn hóa dữ liệu và Chunking cho tiếng Việt
+
+Trong RAG, chất lượng truy hồi phụ thuộc mạnh vào cách cắt đoạn. Nếu đoạn quá dài, embedding trở nên “trung bình hóa” nhiều ý, làm giảm khả năng phân biệt. Nếu đoạn quá ngắn, ngữ cảnh bị thiếu, và truy hồi dễ chọn các mảnh rời rạc. RehabAI áp dụng chunking dựa trên câu/đoạn với giới hạn độ dài ký tự mục tiêu ở mức vài trăm ký tự, nhằm đạt cân bằng: mỗi chunk đủ chứa một ý chuyên môn hoàn chỉnh (triệu chứng, hướng dẫn bài tập, lưu ý chống chỉ định) nhưng vẫn đủ “sắc” để so khớp theo ngữ nghĩa.
+
+Trước chunking, hệ thống làm sạch nhiễu theo luật (rule-based cleaning) sử dụng các mẫu thường gặp trong nội dung web y tế: hotline, đoạn “đặt lịch/liên hệ”, địa chỉ, chân trang, liên kết mạng xã hội, các block “bài viết liên quan”, và những dòng cực ngắn. Mục tiêu là giảm các tín hiệu không liên quan mà embedding có thể vô tình học, khiến truy hồi bị lệch chủ đề.
+
+Sau làm sạch, hệ thống tách câu ưu tiên bằng công cụ NLP tiếng Việt (giữ ranh giới câu hợp lý), có phương án dự phòng tách theo dấu câu khi môi trường thiếu thư viện. Ngoài ra, hệ thống vẫn tôn trọng ranh giới đoạn (dấu xuống dòng kép) vì đây thường là nơi tác giả chuyển ý; giữ ranh giới đoạn giúp chunk tự nhiên hơn và giảm khả năng ghép nhầm hai ý không liên quan.
+
+Một kỹ thuật quan trọng là overlap theo câu. Ở ranh giới chunk, nếu chỉ cắt “đứt” ngay tại điểm đạt giới hạn độ dài, một ý có thể bị chia đôi và mất mạch. Overlap giữ lại 1 câu (hoặc một số rất nhỏ câu “đủ dài, có nghĩa”) từ chunk trước vào chunk sau. Cơ chế này tăng xác suất rằng khi truy hồi một chunk, nó vẫn mang theo bối cảnh chuyển tiếp cần thiết để LLM hiểu đúng.
+
+Ví dụ minh họa chunking: giả sử một bài viết mô tả “bài tập hít thở cải thiện chức năng phổi” có các đoạn hướng dẫn theo từng bước. Nếu tách theo đoạn quá dài, một chunk có thể chứa cả định nghĩa, lợi ích và toàn bộ quy trình, khiến embedding phản ánh tổng hợp nhiều ý. Khi người dùng hỏi “thở cơ hoành tập thế nào?”, truy hồi có thể không ưu tiên đúng phần “quy trình” vì bị pha loãng. Ngược lại, nếu tách quá ngắn (mỗi câu một chunk), truy hồi có thể lấy được các câu rời rạc như “thực hiện 10 lần” nhưng thiếu bối cảnh “tư thế/nhịp thở/điều kiện dừng”. Chunk theo cửa sổ độ dài ký tự với overlap theo câu giúp giữ trọn một “bước” hướng dẫn, đồng thời vẫn giữ liên kết với bước trước đó (ví dụ tư thế chuẩn bị) để tránh hiểu sai.
+
+3) Embedding tiếng Việt và chuẩn hóa vector
+
+RehabAI sử dụng sentence-transformers bi-encoder tiếng Việt để ánh xạ văn bản (cả chunk lẫn câu hỏi) sang cùng một không gian vector. Bi-encoder có ưu điểm hiệu năng: embedding của kho tài liệu được tính trước và lưu lại; khi truy vấn chỉ cần tính embedding cho câu hỏi và thực hiện nearest neighbor search. Để phù hợp với cosine similarity, embedding được chuẩn hóa về độ dài (normalize embeddings). Khi đó, cosine similarity phản ánh chủ yếu góc giữa các vector, giảm ảnh hưởng bởi độ lớn vector và làm kết quả ổn định hơn trong thực tế.
+
+4) Vector search trên Qdrant: cosine similarity và top-k retrieval
+
+Trong thời gian chạy, vector câu hỏi được dùng để truy vấn các điểm gần nhất trong collection bằng cosine similarity. Việc chọn top-k (ví dụ k=10) nhằm tạo “tập ứng viên ngữ cảnh” đủ rộng để bao phủ câu hỏi (nhất là câu hỏi tổng quát), nhưng không quá lớn để prompt bị dài và nhiễu. Các kết quả truy hồi mang theo payload metadata, giúp backend có thể tổng hợp ngữ cảnh tham khảo theo cấu trúc (đoạn trích + nguồn), đồng thời hỗ trợ loại bỏ trùng lặp nguồn hoặc ưu tiên nguồn đáng tin cậy nếu cần mở rộng về sau.
+
+Ví dụ minh họa truy hồi cosine: nếu câu hỏi là “đau vai khi giơ tay lên cao, nên tập gì?”, embedding của câu hỏi sẽ gần với các chunk mô tả bài tập tăng tầm vận động khớp vai, giãn cơ vùng vai-gáy hoặc phục hồi sau chấn thương vai. Qdrant trả về top-k chunk có điểm tương đồng cao nhất; backend sử dụng các chunk này để tạo “ngữ cảnh tham khảo” thay vì để mô hình tự suy diễn hoàn toàn. Trên thực tế, cosine similarity phù hợp cho embedding đã normalize vì phép đo tập trung vào hướng ngữ nghĩa của vector, làm giảm tác động của độ dài câu hỏi hoặc độ dài chunk.
+
+5) Prompting có điều kiện theo ngữ cảnh truy hồi và bộ nhớ hội thoại
+
+Sau retrieval, backend xây dựng ngữ cảnh tham khảo bằng cách ghép các chunk theo thứ tự liên quan (dựa trên điểm tương đồng). Ngữ cảnh này được đặt trong system prompt hoặc phần chỉ dẫn để mô hình ưu tiên sử dụng thông tin đã cung cấp. Song song, một phần lịch sử hội thoại gần nhất được đưa vào như “memory” để mô hình hiểu rằng người dùng đã cung cấp thông tin gì trước đó (ví dụ vị trí đau, mức độ, thời gian, bệnh nền) và tránh yêu cầu lặp lại toàn bộ.
+
+Việc giới hạn history là cần thiết để kiểm soát độ dài prompt và tránh “trôi ngữ cảnh”: khi quá nhiều lịch sử được đưa vào, mô hình có thể bị phân tán và giảm mức ưu tiên cho tài liệu truy hồi. Do đó, hệ thống ưu tiên lịch sử gần nhất, đặc biệt là các cặp hỏi–đáp đã hoàn chỉnh.
+
+6) Streaming sinh câu trả lời
+
+Hệ thống gọi LLM theo chế độ streaming để nội dung được trả dần theo thời gian. Vai trò của streaming chủ yếu nằm ở trải nghiệm: giảm thời gian chờ nhìn thấy ký tự đầu tiên, tạo cảm giác tương tác liên tục, và phù hợp với các câu trả lời tư vấn dài có nhiều bước (đánh giá, khuyến nghị, lưu ý). Phần này là một lựa chọn kỹ thuật tối ưu UX hơn là thay đổi bản chất thuật toán RAG; lõi vẫn là retrieval trước, generation sau.
+
+IV. Luồng xử lý dữ liệu ngoại tuyến (Offline pipeline): từ web → kho tri thức vector
+
+Luồng dữ liệu ngoại tuyến là nền tảng cho retrieval. Quy trình gồm ba giai đoạn chính.
+
+Giai đoạn 1: Thu thập nội dung. Trình crawler tải trang web bằng headless browser để nhận được HTML đã render đầy đủ, sau đó trích xuất nội dung chính dựa trên cấu trúc DOM thường gặp. Ngoài văn bản, crawler giữ metadata (tiêu đề, mô tả, tác giả, ngày, từ khóa, URL nguồn, domain) vì đây là dữ liệu quan trọng để quản trị kho tri thức (theo dõi nguồn/độ mới) và đánh giá chất lượng dữ liệu.
+
+Giai đoạn 2: Tiền xử lý và chunking. Văn bản được làm sạch nhiễu theo luật, sau đó tách câu/đoạn. Bộ tạo chunk ghép các câu theo giới hạn độ dài ký tự, áp dụng overlap theo câu để bảo toàn mạch. Mỗi chunk được lưu cùng metadata của tài liệu gốc và các chỉ số mô tả (độ dài, số thứ tự chunk) để phục vụ truy vết.
+
+Giai đoạn 3: Embedding và lập chỉ mục. Mỗi chunk được embedding bằng mô hình tiếng Việt, chuẩn hóa vector và đẩy lên Qdrant. Qdrant tạo collection với khoảng cách cosine. Việc đẩy theo batch giảm overhead mạng và tăng hiệu năng. Payload metadata được lưu kèm với vector để truy xuất nguồn và hỗ trợ các chiến lược lọc/rerank trong tương lai (ví dụ ưu tiên domain uy tín, loại bỏ tài liệu quá cũ, hoặc gom nhóm theo chủ đề).
+
+V. Luồng thời gian chạy (Online pipeline): từ câu hỏi → truy hồi → sinh câu trả lời
+
+Khi người dùng đặt câu hỏi trên giao diện, frontend hình thành một yêu cầu bao gồm nội dung câu hỏi và một phần lịch sử hội thoại gần nhất. Backend nhận yêu cầu và thực hiện các bước:
+
+(1) Biểu diễn câu hỏi: câu hỏi được đưa qua mô hình embedding tiếng Việt để tạo vector truy vấn, với cùng cách chuẩn hóa như ở kho tri thức.
+
+(2) Truy hồi ngữ cảnh: vector truy vấn được tìm kiếm trong Qdrant theo cosine similarity, lấy ra top-k chunk liên quan nhất. Mỗi chunk mang theo văn bản và metadata nguồn.
+
+(3) Tổng hợp ngữ cảnh tham khảo: backend ghép các chunk thành một ngữ cảnh có cấu trúc, nhằm giúp LLM phân biệt được từng đoạn trích và nguồn tương ứng, tránh lẫn lộn giữa các mảnh thông tin.
+
+(4) Sinh câu trả lời có điều kiện: backend xây dựng prompt gồm chỉ dẫn vai trò (tư vấn phục hồi chức năng), ngữ cảnh tham khảo truy hồi, và history gần nhất. LLM sinh câu trả lời tiếng Việt theo phong cách tư vấn, ưu tiên dựa trên ngữ cảnh đã cung cấp, đồng thời vẫn có khả năng diễn giải mở rộng khi tài liệu không đủ bao phủ.
+
+(5) Trả kết quả theo thời gian thực: câu trả lời được cung cấp theo dạng streaming để người dùng theo dõi tiến trình trả lời. Việc tổ chức theo streaming giúp giảm thời gian chờ cảm nhận và tăng tính tương tác của hệ thống hội thoại.
+
+VI. Lý do lựa chọn kiến trúc và hướng mở rộng
+
+Việc lựa chọn RAG thay cho chỉ dùng LLM thuần túy là phù hợp với bài toán tư vấn sức khỏe: cần bám sát tri thức có nguồn và giảm suy đoán. Embedding + Qdrant giúp truy hồi ngữ nghĩa tốt hơn so với tìm kiếm từ khóa, đặc biệt với tiếng Việt (đa dạng cách diễn đạt, từ đồng nghĩa, và câu hỏi mang tính mô tả). Chunking theo câu/đoạn và overlap là nền tảng để retrieval “đúng đoạn” thay vì chỉ “đúng bài”, từ đó LLM có đủ ngữ cảnh để trả lời cụ thể.
+
+Kiến trúc tách frontend/backend/vectorDB/LLM cho phép phát triển theo từng lớp: có thể thay LLM, thay mô hình embedding, bổ sung reranking, thêm bộ lọc theo độ tin cậy nguồn, hoặc mở rộng lưu trữ session phía server mà không thay đổi căn bản luồng RAG. Các tham số kết nối được tách ra bằng biến môi trường để thuận tiện cho triển khai đa môi trường và quản trị cấu hình.
+
+VII. Ghi chú kỹ thuật (mức hệ thống) về bảo mật và vận hành
+
+Hệ thống quản lý thông tin nhạy cảm (khóa truy cập dịch vụ vector/LLM, URL dịch vụ) thông qua biến môi trường. Cách tiếp cận này giúp ngăn việc “hard-code” khóa trong mã nguồn và cho phép triển khai nhiều môi trường với cấu hình khác nhau. Với các hệ thống tư vấn liên quan sức khỏe, đây là nền tảng để tiến tới các yêu cầu vận hành nghiêm ngặt hơn (phân quyền, audit log, giới hạn truy cập, và chính sách lưu trữ dữ liệu người dùng) trong các giai đoạn phát triển tiếp theo.
+
+VIII. Lựa chọn tham số và lập luận thiết kế (Design rationale)
+
+1) Độ dài chunk và chiến lược overlap
+
+Thiết kế chunk theo “cửa sổ độ dài ký tự” phản ánh một thực tế quan trọng: embedding sentence-level có khả năng nắm bắt ngữ nghĩa tốt ở phạm vi vài câu đến một đoạn ngắn, nhưng sẽ suy giảm tính phân biệt khi đoạn quá dài và chứa nhiều ý không đồng nhất. Vì vậy, kích thước chunk được chọn ở mức vài trăm ký tự nhằm cân bằng giữa hai tiêu chí đối nghịch: (i) đủ bối cảnh để diễn giải đúng (context sufficiency) và (ii) đủ tập trung để truy hồi chính xác (retrieval sharpness).
+
+Overlap theo câu được lựa chọn thay cho overlap theo ký tự thuần túy để giữ tính “hợp ngữ nghĩa”. Overlap theo ký tự có thể cắt giữa câu, dẫn tới các mảnh văn bản không trọn ý, làm embedding kém ổn định và gây sai lệch truy hồi. Overlap theo câu (và chỉ giữ các câu đủ dài) giúp bảo toàn đơn vị thông tin tự nhiên của tiếng Việt, hạn chế lặp dư thừa nhưng vẫn giữ liên kết chuyển tiếp.
+
+2) Top-k retrieval và kiểm soát nhiễu ngữ cảnh
+
+Top-k là tham số nhạy cảm: k nhỏ có thể bỏ sót ngữ cảnh liên quan (đặc biệt khi câu hỏi tổng quát hoặc đa ý), trong khi k lớn dễ đưa nhiễu vào prompt, làm mô hình phân tán chú ý. Việc chọn k ở mức khoảng 10 được xem như một điểm cân bằng thực nghiệm cho các hệ thống RAG quy mô nhỏ–trung bình: đủ để bao phủ các khía cạnh chính, nhưng vẫn giữ prompt gọn và giảm rủi ro “context dilution”.
+
+Ở hướng mở rộng, top-k có thể được kết hợp với cơ chế lọc hoặc tái xếp hạng (reranking). Trong đó, vector search đóng vai trò tạo tập ứng viên nhanh (candidate generation), còn reranking (bằng cross-encoder hoặc heuristic theo metadata) giúp tăng độ chính xác ở các vị trí đầu.
+
+3) Chuẩn hóa embedding và lựa chọn cosine similarity
+
+Cosine similarity được sử dụng vì phù hợp với embedding đã normalize: phép đo đánh giá mức độ tương đồng theo “hướng” ngữ nghĩa trong không gian vector. Điều này đặc biệt hữu ích khi câu hỏi có độ dài biến thiên lớn (từ một cụm từ đến một đoạn mô tả dài), vì chuẩn hóa giúp giảm ảnh hưởng của độ dài văn bản tới độ lớn vector và làm truy hồi ổn định hơn.
+
+4) Vì sao giữ “memory” ở phía ứng dụng
+
+Trong giai đoạn triển khai hiện tại, memory được xây dựng từ lịch sử hội thoại ở phía client và gửi kèm mỗi lượt hỏi. Cách làm này giảm nhu cầu quản trị trạng thái phía server, đơn giản hóa vận hành và phù hợp khi dữ liệu người dùng cần hạn chế lưu trữ. Tuy nhiên, để đảm bảo chất lượng hội thoại, memory vẫn cần được giới hạn số lượt và ưu tiên các cặp hỏi–đáp đã hoàn chỉnh; mục tiêu là giữ đủ thông tin nền mà không làm prompt bị phình to hoặc làm giảm ưu tiên cho ngữ cảnh truy hồi.
+
+IX. Ví dụ minh họa luồng xử lý đầy đủ (Case study mô tả)
+
+Giả sử người dùng hỏi: “Sau tai biến, bàn tay yếu và cứng, nên tập như thế nào để mở tay tốt hơn?”
+
+Bước 1: Frontend hình thành yêu cầu hội thoại gồm câu hỏi và một phần lịch sử gần nhất (ví dụ các thông tin người dùng đã cung cấp về thời gian sau tai biến, mức độ co cứng, tay thuận… nếu có).
+
+Bước 2: Backend tạo embedding cho câu hỏi. Vector này là biểu diễn ngữ nghĩa của “phục hồi bàn tay sau tai biến”, nhấn mạnh vào các khái niệm như co cứng, vận động tinh, tầm vận động, và bài tập chức năng.
+
+Bước 3: Qdrant thực hiện truy vấn cosine để lấy top-k chunk gần nhất. Các chunk thường rơi vào nhóm: bài tập ROM cho cổ tay–ngón tay, bài tập duỗi gân, bài tập vận động tinh (nhặt đồ vật nhỏ), và lưu ý an toàn (đau tăng, tê, sưng).
+
+Bước 4: Backend tổng hợp ngữ cảnh tham khảo từ các chunk thành một tài liệu nền có cấu trúc. Ngữ cảnh này đóng vai trò như “tài liệu nền” cho mô hình ngôn ngữ, giúp mô hình ưu tiên nội dung có căn cứ thay vì đưa ra khuyến nghị chung chung.
+
+Bước 5: LLM sinh câu trả lời theo phong cách tư vấn, thường có cấu trúc: đánh giá nhanh (hỏi thêm dấu hiệu), nhóm bài tập theo mục tiêu (giảm co cứng, tăng ROM, tăng chức năng), liều lượng tập (số lần/ngày), và cảnh báo dừng tập khi có dấu hiệu bất thường. Kết quả được trả dần theo thời gian để giao diện hiển thị liên tục.
+
+X. Giới hạn và rủi ro kỹ thuật (định hướng hoàn thiện)
+
+1) Giới hạn độ phủ tri thức: nếu kho tri thức chưa đủ rộng hoặc tài liệu không cập nhật, retrieval có thể trả về ngữ cảnh kém liên quan. Khi đó, câu trả lời có thể thiên về kiến thức tổng quát của mô hình ngôn ngữ. Hướng khắc phục là mở rộng nguồn, bổ sung chiến lược chọn nguồn uy tín và theo dõi độ mới của tài liệu.
+
+2) Nhiễu từ dữ liệu web: nội dung web thường chứa khối quảng cáo/CTA/địa chỉ. Dù đã làm sạch theo luật, vẫn có khả năng sót nhiễu làm sai embedding và kéo lệch truy hồi. Hướng khắc phục là tăng cường tiền xử lý theo cấu trúc trang và bổ sung thống kê chất lượng chunk.
+
+3) Sai lệch do chunking: chunk quá ngắn hoặc cắt sai ranh giới ý có thể làm retrieval “đúng chủ đề nhưng sai chi tiết”. Hướng khắc phục là đánh giá lại kích thước chunk theo loại tài liệu (hướng dẫn bài tập, kiến thức bệnh học, hỏi–đáp) và áp dụng chunking theo tiêu đề/heading khi có sẵn.
+
+4) Hallucination và an toàn y tế: dù có RAG, LLM vẫn có thể diễn giải vượt quá tài liệu hoặc khuyến nghị không phù hợp cho một cá nhân. Hướng khắc phục là bổ sung cơ chế “safety layer” (điều kiện từ chối/khuyến nghị đi khám), ràng buộc nội dung theo guideline, và thiết kế câu hỏi sàng lọc bắt buộc trước khi khuyến nghị bài tập có rủi ro.
+
